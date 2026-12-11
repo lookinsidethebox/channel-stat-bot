@@ -112,6 +112,26 @@ test('a new UTC day starts from zero without borrowing yesterday counters', asyn
   assert.deepEqual((await h.state()).days[day].counts, emptyCounts());
 });
 
+test('owner correction removes a stale candidate and unblocks two Ads joins', async t => {
+  const h = await harness(t);
+  const events = [join(1, '01:00:00'), join(2, '02:00:00'), join(3, '03:00:00')];
+  for (const event of events) await h.memberStore.recordMemberEvent(event);
+  h.setSnapshot(snapshot({ ads: 2 }, '03:01:00'));
+  await h.instance.checkPending();
+  assert.equal(Object.keys((await h.state()).pending).length, 3);
+  const data = JSON.parse(await fs.readFile(h.memberPath, 'utf8'));
+  data.members[0].joinNotification = { status: 'sent', messageIds: [100] };
+  await fs.writeFile(h.memberPath, JSON.stringify(data));
+  await h.memberStore.setManualSourceByNotification(100, 'pm');
+  h.setSnapshot(snapshot({ ads: 2 }, '03:02:00'));
+  await h.instance.checkPending();
+  assert.equal((await h.memberStore.getMember(1, events[0].occurredAt)).source.type, 'pm');
+  for (const event of events.slice(1)) {
+    assert.equal((await h.memberStore.getMember(event.user.id, event.occurredAt)).source.type, 'ads');
+  }
+  assert.equal(Object.keys((await h.state()).pending).length, 0);
+});
+
 test('manual and direct sources are preserved while their joins consume statistics deltas', async t => {
   const h = await harness(t);
   const source = { type: 'ads', name: null, attribution: 'manual', confirmedBy: 'owner' };

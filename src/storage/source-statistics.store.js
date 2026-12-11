@@ -40,6 +40,12 @@ function createSourceStatisticsStore(channelId, filePath = path.join(__dirname, 
     async getState() { await queue; return read(); },
     registerPending(members) {
       return update(state => {
+        // Owner corrections finish the member lookup. Do not keep those joins
+        // blocking the remaining candidates in the statistics queue.
+        const active = new Set(members.map(member => membershipKey(member.userId, member.addedAt)));
+        for (const key of Object.keys(state.pending)) {
+          if (!active.has(key)) delete state.pending[key];
+        }
         for (const member of members) {
           const key = membershipKey(member.userId, member.addedAt);
           if (!state.decisions[key]) state.pending[key] = { key, userId: member.userId, addedAt: member.addedAt };
