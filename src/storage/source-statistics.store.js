@@ -52,6 +52,16 @@ function createSourceStatisticsStore(channelId, filePath = path.join(__dirname, 
         }
       });
     },
+    closeBefore(checkedAt) {
+      return update(state => {
+        for (const [key, entry] of Object.entries(state.pending)) {
+          if (entry.addedAt.slice(0, 10) >= checkedAt.slice(0, 10)) continue;
+          state.decisions[key] = { userId: entry.userId, addedAt: entry.addedAt,
+            day: entry.addedAt.slice(0, 10), checkedAt, status: 'unresolved', reason: 'day_closed' };
+          delete state.pending[key];
+        }
+      });
+    },
     applySnapshot(snapshot) { return update(state => applySnapshot(state, snapshot)); },
   };
 }

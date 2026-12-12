@@ -20,6 +20,10 @@ function applySnapshot(state, snapshot, members) {
     throw new Error('ADS_ACCOUNT_OR_CHANNEL_CHANGED');
   }
   if (state.lastCheckedAt && snapshot.fetchedAt < state.lastCheckedAt) throw new Error('ADS_STALE_SNAPSHOT');
+  const today = snapshot.fetchedAt.slice(0, 10);
+  const previousDay = state.lastCheckedAt?.slice(0, 10);
+  const rollover = previousDay && previousDay < today;
+  const yesterday = new Date(Date.parse(`${today}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
   const first = !state.initializedAt;
   state.accountId = snapshot.accountId;
   state.username = snapshot.username;
@@ -39,10 +43,39 @@ function applySnapshot(state, snapshot, members) {
   }
   for (const member of members) {
     if (state.decisions[membershipKey(member.userId, member.addedAt)]) continue;
-    if (member.addedAt <= state.initializedAt) decide(member, 'unresolved', 'no_prior_snapshot');
+    if (member.addedAt.slice(0, 10) < today
+      && (!rollover || member.addedAt.slice(0, 10) !== yesterday || previousDay !== yesterday)) {
+      decide(member, 'unresolved', 'day_closed');
+    } else if (member.addedAt <= state.initializedAt) decide(member, 'unresolved', 'no_prior_snapshot');
     else if (member.source?.type === 'ads') pending.push(member);
-    else if (['unknown', 'undefined'].includes(member.source?.type) && member.sourceLookup?.status === 'pending') pending.push(member);
+    else if (['unknown', 'undefined'].includes(member.source?.type)
+      && (member.sourceLookup?.status === 'pending' || rollover)) pending.push(member);
     else decide(member, ['unknown', 'undefined'].includes(member.source?.type) ? 'unresolved' : 'not_applicable', 'source_is_not_ads');
+  }
+  if (rollover) {
+    const old = pending.filter(member => member.addedAt.slice(0, 10) < today);
+    const current = pending.filter(member => member.addedAt.slice(0, 10) >= today);
+    const ids = Object.keys(snapshot.ads);
+    const delta = Object.fromEntries(ids.map(id => [id, snapshot.ads[id].actions - (state.baseline[id]?.actions || 0)]));
+    const increased = ids.filter(id => delta[id] > 0);
+    const total = Object.values(delta).reduce((sum, value) => sum + value, 0);
+    const changed = Object.keys(state.baseline).some(id => snapshot.ads[id]
+      ? state.baseline[id].promoteUrl !== snapshot.ads[id].promoteUrl : state.baseline[id].actions !== 0);
+    const nearMidnight = Date.parse(snapshot.fetchedAt) - Date.parse(`${today}T00:00:00Z`) < 60000;
+    const olderBacklog = members.some(member => member.addedAt.slice(0, 10) < yesterday);
+    const matched = nearMidnight && !olderBacklog && previousDay === yesterday && !current.length && old.length
+      && old.every(member => member.source?.type === 'ads') && !changed
+      && Object.values(delta).every(value => value >= 0) && increased.length === 1 && total === old.length;
+    for (const member of old) {
+      const ad = matched && snapshot.ads[increased[0]];
+      decide(member, matched ? 'matched' : 'unresolved', matched ? null : 'day_closed',
+        ad ? { accountId: snapshot.accountId, adId: ad.adId, title: ad.title, attribution: 'statistics_delta' } : null, delta);
+    }
+    // The API only supplies cumulative counters. Arrivals before this baseline
+    // cannot be separated safely from yesterday's delayed increments.
+    for (const member of current) decide(member, 'unresolved', 'day_boundary_overlap');
+    state.baseline = snapshot.ads;
+    return;
   }
   const ids = Object.keys(snapshot.ads);
   // A newly created ad has an implicit zero baseline. Its first reported join
@@ -88,21 +121,32 @@ function createAdsStatisticsStore(channelId, filePath = path.join(__dirname, '..
     validateAds(state.baseline);
     return state;
   }
+  function update(action) {
+    const operation = queue.then(async () => {
+      const state = await read();
+      action(state);
+      await mkdir(path.dirname(filePath), { recursive: true });
+      const temporary = `${filePath}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(temporary, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
+        await rename(temporary, filePath);
+      } finally { await rm(temporary, { force: true }); }
+    });
+    queue = operation.catch(() => {});
+    return operation;
+  }
   return {
     async getState() { await queue; return read(); },
-    applySnapshot(snapshot, members) {
-      const operation = queue.then(async () => {
-        const state = await read();
-        applySnapshot(state, snapshot, members);
-        await mkdir(path.dirname(filePath), { recursive: true });
-        const temporary = `${filePath}.${randomUUID()}.tmp`;
-        try {
-          await writeFile(temporary, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
-          await rename(temporary, filePath);
-        } finally { await rm(temporary, { force: true }); }
+    applySnapshot(snapshot, members) { return update(state => applySnapshot(state, snapshot, members)); },
+    closeBefore(checkedAt, members) {
+      return update(state => {
+        for (const member of members) {
+          const key = membershipKey(member.userId, member.addedAt);
+          if (member.addedAt.slice(0, 10) >= checkedAt.slice(0, 10) || state.decisions[key]) continue;
+          state.decisions[key] = { userId: member.userId, addedAt: member.addedAt,
+            checkedAt, status: 'unresolved', reason: 'day_closed' };
+        }
       });
-      queue = operation.catch(() => {});
-      return operation;
     },
   };
 }

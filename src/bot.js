@@ -31,6 +31,7 @@ const { createReactionStatistics } = require('./services/reaction-statistics.ser
 function createBot({ token, ownerId, channelId, discussionGroupId, debugMemberUpdates = false, sourceStatistics: statisticsConfig, adsStatistics: adsConfig, dailySummary = false, monthlySummary = false }, {
   memberStore = createMemberStore(),
   notificationNow,
+  statisticsNow,
   urlPromosStore = createUrlPromosStore(),
   statisticsStore = createSourceStatisticsStore(channelId),
   statisticsReader,
@@ -79,6 +80,8 @@ function createBot({ token, ownerId, channelId, discussionGroupId, debugMemberUp
     bot.adsStatistics = createAdsStatisticsMonitor({
       reader: adsStatisticsReader || createTelegramAdsReader({ ...adsConfig, getChannel: () => bot.telegram.getChat(channelId) }),
       statisticsStore: adsStatisticsStore, memberStore, logger,
+      ...(statisticsNow ? { now: statisticsNow } : {}),
+      beforeFinalCheck: () => bot.sourceStatistics?.checkPending(),
       onChecked: sendPendingJoins,
     });
   }
@@ -87,6 +90,7 @@ function createBot({ token, ownerId, channelId, discussionGroupId, debugMemberUp
     bot.sourceStatistics = createSourceStatisticsMonitor({
       reader: channelStatisticsReader,
       statisticsStore, memberStore, logger,
+      ...(statisticsNow ? { now: statisticsNow } : {}),
       onChecked: sendPendingJoins,
     });
   }

@@ -35,6 +35,7 @@ async function harness(t, { sources = true, ads = true } = {}) {
     const bot = createBot({ ...config, sourceStatistics: sources ? {} : undefined, adsStatistics: ads ? {} : undefined }, {
       memberStore,
       notificationNow: () => notificationTime,
+      statisticsNow: () => new Date(at(hour)),
       urlPromosStore: createUrlPromosStore(path.join(directory, 'url-promos.json')),
       statisticsStore: createSourceStatisticsStore(config.channelId, path.join(directory, 'sources.json')),
       adsStatisticsStore: createAdsStatisticsStore(config.channelId, path.join(directory, 'ads.json')),
@@ -189,7 +190,7 @@ test('campaign already known to Ads statistics is reported after its source is i
   assert.equal(h.messages.length, 2);
 });
 
-test('undefined source is reported without a manual prompt after 30 minutes and a later source still updates', async t => {
+test('unknown source stays silent during the day and a later known source updates', async t => {
   const h = await harness(t);
   await h.bot.handleUpdate(joinUpdate());
   h.setNotificationTime(Date.parse(at(1)) + 29 * 60000 + 59000);
@@ -197,13 +198,12 @@ test('undefined source is reported without a manual prompt after 30 minutes and 
   assert.equal(h.messages.length, 1);
   h.setNotificationTime(Date.parse(at(1)) + 30 * 60000);
   await h.bot.memberNotifications.sendPending();
-  assert.equal(h.messages.length, 2);
-  assert.equal(h.messages[1][1], sourceUpdate('undefined'));
+  assert.equal(h.messages.length, 1);
   assert.equal((await h.memberStore.getMember(345, at(1))).source.type, 'undefined');
-  assert.equal((await h.memberStore.getMember(345, at(1))).sourceNotification.status, 'unknown_sent');
+  assert.equal((await h.memberStore.getMember(345, at(1))).sourceNotification.status, 'pending');
   h.setCounts({ url: 1 });
   await h.bot.sourceStatistics.checkPending();
-  assert.equal(h.messages[2][1], sourceUpdate('URL'));
+  assert.equal(h.messages[1][1], sourceUpdate('URL'));
   assert.equal((await h.memberStore.getMember(345, at(1))).sourceNotification.status, 'sent');
 });
 
@@ -214,7 +214,7 @@ test('the owner can label an unknown source by replying after the timeout', asyn
   h.setNotificationTime(Date.parse(at(1)) + 30 * 60000);
   await h.bot.memberNotifications.sendPending();
   const restarted = await h.restart();
-  await restarted.bot.handleUpdate(sourceReply('URL', 2));
+  await restarted.bot.handleUpdate(sourceReply('URL', 1));
   assert.equal((await h.memberStore.getMember(345, at(1))).source.type, 'url');
   assert.ok(h.messages.some(item => item[1] === sourceUpdate('URL (Статья)')));
 });
@@ -304,4 +304,19 @@ test('a returning member gets the saved history immediately and the campaign lat
   await h.bot.adsStatistics.checkPending();
   assert.equal(h.messages.length, 2);
   assert.deepEqual(h.errors, []);
+});
+
+test('closed Ads lookup reports the known source without a campaign once', async t => {
+  const h = await harness(t);
+  await h.bot.handleUpdate(joinUpdate());
+  h.setCounts({ ads: 1 });
+  await h.bot.sourceStatistics.checkPending();
+  assert.equal(h.messages.length, 1);
+  await h.memberStore.resolveMemberCampaign({ userId: 345, addedAt: at(1),
+    checkedAt: '2026-09-30T00:00:01.000Z', status: 'unresolved', reason: 'day_closed' });
+  await h.bot.memberNotifications.sendPending();
+  assert.equal(h.messages[1][1], sourceUpdate('Ads (кампания неизвестна)'));
+  const restarted = await h.restart();
+  await restarted.bot.memberNotifications.sendPending();
+  assert.equal(h.messages.length, 2);
 });

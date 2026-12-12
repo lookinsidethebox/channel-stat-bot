@@ -59,6 +59,8 @@ function applySnapshot(state, snapshot) {
   const initializing = !state.initializedAt;
   if (initializing) state.initializedAt = snapshot.fetchedAt;
   const resolved = [];
+  const today = snapshot.fetchedAt.slice(0, 10);
+  const yesterday = new Date(Date.parse(`${today}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
   function decide(entry, day, details) {
     const decision = { userId: entry.userId, addedAt: entry.addedAt, day, checkedAt: snapshot.fetchedAt, ...details };
     state.decisions[entry.key] = decision;
@@ -68,7 +70,9 @@ function applySnapshot(state, snapshot) {
 
   // A baseline taken after the join cannot identify that historic join.
   for (const entry of Object.values(state.pending)) {
-    if (entry.addedAt <= state.initializedAt) {
+    if (entry.addedAt.slice(0, 10) < yesterday) {
+      decide(entry, entry.addedAt.slice(0, 10), { status: 'unresolved', reason: 'day_closed' });
+    } else if (entry.addedAt <= state.initializedAt) {
       decide(entry, entry.addedAt.slice(0, 10), { status: 'unresolved', reason: 'no_prior_snapshot' });
     }
   }
@@ -101,7 +105,9 @@ function applySnapshot(state, snapshot) {
   }
   const firstDay = Object.keys(snapshot.days).sort()[0];
   for (const entry of Object.values(state.pending)) {
-    if (firstDay && entry.addedAt.slice(0, 10) < firstDay) {
+    if (entry.addedAt.slice(0, 10) < today) {
+      decide(entry, entry.addedAt.slice(0, 10), { status: 'unresolved', reason: 'day_closed' });
+    } else if (firstDay && entry.addedAt.slice(0, 10) < firstDay) {
       decide(entry, entry.addedAt.slice(0, 10), { status: 'unresolved', reason: 'day_no_longer_available' });
     }
   }

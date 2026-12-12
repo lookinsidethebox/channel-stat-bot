@@ -28,6 +28,7 @@ async function harness(t) {
   const members = createMemberStore(memberPath);
   let next = snapshot({ 1: 10, 2: 20 }, instant(0));
   let requests = 0;
+  let clock;
   const notifications = [];
   const errors = [];
   function monitor(memberStore = members) {
@@ -35,6 +36,7 @@ async function harness(t) {
       reader: { fetch: async () => { requests++; if (next instanceof Error) throw next; return next; }, close: async () => {} },
       statisticsStore: createAdsStatisticsStore(channelId, statsPath), memberStore,
       onResolved: async member => notifications.push(member), logger: { error: (...args) => errors.push(args.join(' ')) },
+      now: () => new Date(clock || (next instanceof Error ? instant(12) : next.fetchedAt)),
       retryMs: 5,
     });
     t.after(() => instance.stop());
@@ -44,6 +46,7 @@ async function harness(t) {
   // Initialize without a background timer; tests trigger each subsequent check explicitly.
   await instance.checkPending();
   return { dir, memberPath, statsPath, members, instance, monitor, notifications, errors,
+    setNow: value => { clock = value; },
     setSnapshot: value => { next = value; }, requests: () => requests,
     state: () => createAdsStatisticsStore(channelId, statsPath).getState(),
     member: event => members.getMember(event.user.id, event.occurredAt),
@@ -89,7 +92,7 @@ test('holds counters until the source and Ads counters update, then notifies onc
   assert.equal(h.notifications.length, 1);
 });
 
-test('unchanged counters stay pending across UTC midnight', async t => {
+test('the final UTC midnight check can resolve yesterday before closing it', async t => {
   const h = await harness(t);
   const event = join(1);
   await h.members.recordMemberEvent(event);
@@ -274,4 +277,102 @@ test('Ads reader does not leak credentials from HTTP errors or API error bodies'
   for (const response of [new Error('Authorization: Bearer fake-private-token'), { ok: false, error: 'fake-private-token' }]) {
     await assert.rejects(fakeReader([response]).fetch(), error => /^ADS_/.test(error.message) && !error.message.includes('fake-private-token'));
   }
+});
+
+
+test('day-end check waits during the day, closes missing counters once, and starts a fresh baseline', async t => {
+  const h = await harness(t);
+  const old = join(1);
+  await h.members.recordMemberEvent(old);
+  h.setSnapshot(snapshot({ 1: 10, 2: 20 }));
+  await h.instance.checkJoin(old);
+  const before = h.requests();
+  await h.instance.checkDayEnd();
+  assert.equal(h.requests(), before);
+  h.setSnapshot(snapshot({ 1: 10, 2: 20 }, '2026-09-30T00:00:01.000Z'));
+  await h.instance.checkDayEnd();
+  assert.equal((await h.member(old)).adsCampaign.reason, 'day_closed');
+  assert.equal(h.requests(), before + 1);
+  await h.monitor().checkDayEnd();
+  assert.equal(h.requests(), before + 1);
+  const next = { ...join(2), occurredAt: '2026-09-30T01:00:00.000Z' };
+  await h.members.recordMemberEvent(next);
+  h.setSnapshot(snapshot({ 1: 10, 2: 21 }, '2026-09-30T01:00:01.000Z'));
+  await h.instance.checkJoin(next);
+  assert.equal((await h.member(next)).adsCampaign.adId, 2);
+  assert.equal((await h.member(old)).adsCampaign.status, 'unresolved');
+});
+
+test('unknown yesterday sources close without blocking tomorrow or assigning a campaign by guesswork', async t => {
+  const h = await harness(t);
+  const unknown = join(1, { type: 'unknown' });
+  const known = join(2);
+  for (const event of [unknown, known]) await h.members.recordMemberEvent(event);
+  h.setSnapshot(snapshot({ 1: 12, 2: 20 }, '2026-09-30T00:00:01.000Z'));
+  await h.instance.checkDayEnd();
+  assert.equal((await h.member(known)).adsCampaign.reason, 'day_closed');
+  assert.equal((await h.member(unknown)).adsCampaign, undefined);
+  assert.equal((await h.state()).baseline['1'].actions, 12);
+});
+
+test('a failed final request closes yesterday durably and waits for a new baseline before attributing new joins', async t => {
+  const h = await harness(t);
+  const old = join(1);
+  await h.members.recordMemberEvent(old);
+  h.setNow('2026-09-30T00:00:01.000Z');
+  h.setSnapshot(new Error('network unavailable'));
+  await h.instance.checkDayEnd();
+  assert.equal((await h.member(old)).adsCampaign.reason, 'day_closed');
+  const restarted = h.monitor();
+  h.setSnapshot(snapshot({ 1: 11, 2: 20 }, '2026-09-30T00:01:00.000Z'));
+  await restarted.checkDayEnd();
+  assert.equal((await h.member(old)).adsCampaign.adId, undefined);
+  assert.equal((await h.state()).baseline['1'].actions, 11);
+});
+
+test('restart after missing midnight never mixes yesterday and today candidates', async t => {
+  const h = await harness(t);
+  const old = join(1);
+  const current = { ...join(2), occurredAt: '2026-09-30T01:00:00.000Z' };
+  for (const event of [old, current]) await h.members.recordMemberEvent(event);
+  h.setSnapshot(snapshot({ 1: 11, 2: 21 }, '2026-09-30T01:01:00.000Z'));
+  await h.monitor().checkPending();
+  assert.equal((await h.member(old)).adsCampaign.reason, 'day_closed');
+  assert.equal((await h.member(current)).adsCampaign.reason, 'day_boundary_overlap');
+  assert.equal((await h.state()).baseline['2'].actions, 21);
+});
+
+test('old backlog from several days ago is closed before a fresh day baseline', async t => {
+  const h = await harness(t);
+  const old = join(1);
+  await h.members.recordMemberEvent(old);
+  h.setSnapshot(snapshot({ 1: 11, 2: 20 }, '2026-10-03T00:00:01.000Z'));
+  await h.instance.checkDayEnd();
+  assert.equal((await h.member(old)).adsCampaign.reason, 'day_closed');
+  assert.equal((await h.member(old)).adsCampaign.adId, undefined);
+});
+
+test('rate-limit cooldown cannot carry yesterday candidates into a new day', async t => {
+  const h = await harness(t);
+  const old = join(1);
+  await h.members.recordMemberEvent(old);
+  const error = new Error('ADS_RATE_LIMITED');
+  error.retryAfterSeconds = 3600;
+  h.setSnapshot(error);
+  await h.instance.checkJoin(old);
+  const before = h.requests();
+  h.setNow('2026-09-30T00:00:01.000Z');
+  await h.instance.checkDayEnd();
+  assert.equal(h.requests(), before);
+  assert.equal((await h.member(old)).adsCampaign.reason, 'day_closed');
+});
+
+test('a late restart without new candidates still does not attribute new-day cumulative counters to yesterday', async t => {
+  const h = await harness(t);
+  const old = join(1);
+  await h.members.recordMemberEvent(old);
+  h.setSnapshot(snapshot({ 1: 11, 2: 20 }, '2026-09-30T06:00:00.000Z'));
+  await h.monitor().checkDayEnd();
+  assert.equal((await h.member(old)).adsCampaign.reason, 'day_closed');
+  assert.equal((await h.member(old)).adsCampaign.adId, undefined);
 });

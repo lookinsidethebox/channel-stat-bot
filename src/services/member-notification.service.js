@@ -171,8 +171,10 @@ function createMemberNotifier({ memberStore, sendMessage, channelId, logger = co
         if (member.joinNotification?.status !== 'sent') continue;
         const unknown = ['unknown', 'undefined'].includes(member.source?.type);
         if (unknown && (member.sourceNotification.status === 'unknown_sent'
-          || now() - Date.parse(member.addedAt) < attributionTimeoutMs)) continue;
-        if (member.source?.type === 'ads' && !member.adsCampaign?.title) continue;
+          || member.sourceLookup?.status === 'pending'
+          || (!member.sourceLookup && now() - Date.parse(member.addedAt) < attributionTimeoutMs))) continue;
+        if (member.source?.type === 'ads' && !member.adsCampaign?.title
+          && member.adsCampaign?.status === 'pending') continue;
         const key = membershipKey(member.userId, member.addedAt);
         const status = unknown ? 'unknown_sent' : 'sent';
         try {

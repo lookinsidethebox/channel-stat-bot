@@ -28,12 +28,14 @@ async function harness(t) {
   let statisticsStore = createSourceStatisticsStore(channelId, statsPath);
   let next = snapshot({}, '00:00:00');
   let requests = 0;
+  let clock;
   const notifications = [];
   function monitor(store = memberStore) {
     statisticsStore = createSourceStatisticsStore(channelId, statsPath);
     return createSourceStatisticsMonitor({
       reader: { fetch: async () => { requests += 1; if (next instanceof Error) throw next; return next; }, close: async () => {} },
       memberStore: store, statisticsStore,
+      now: () => new Date(clock || (next instanceof Error ? `${day}T12:00:00Z` : next.fetchedAt)),
       onResolved: async member => notifications.push(member),
       logger: { error() {} },
     });
@@ -42,6 +44,7 @@ async function harness(t) {
   t.after(() => instance.stop());
   await instance.start();
   return { dir, memberPath, statsPath, memberStore, instance, monitor, notifications,
+    setNow: value => { clock = value; },
     setSnapshot: value => { next = value; }, requests: () => requests,
     state: () => statisticsStore.getState(),
   };
@@ -197,4 +200,37 @@ test('graph parser maps all requested categories and rejects incomplete or inval
   assert.throws(() => parseSourceGraph({ ...graph, columns: [['x', x], ['y0']] }));
   assert.throws(() => parseSourceGraph({ ...graph, columns: [['x', x], ['y0', -1]] }));
   assert.throws(() => parseSourceGraph({ ...graph, columns: [['x', x + 1000], ['y0', 1]] }));
+});
+
+
+test('final next-day snapshot resolves yesterday when possible and closes the remaining backlog', async t => {
+  const h = await harness(t);
+  const event = join(1, '01:00:00');
+  await h.memberStore.recordMemberEvent(event);
+  h.setSnapshot({ channelId, fetchedAt: '2026-09-29T00:00:01.000Z', days: { [day]: counts({ ads: 1 }), '2026-09-29': counts({}) } });
+  await h.instance.checkPending();
+  assert.equal((await h.memberStore.getMember(1, event.occurredAt)).source.type, 'ads');
+  const next = join(2, '01:00:00', '2026-09-29');
+  await h.memberStore.recordMemberEvent(next);
+  h.setSnapshot({ channelId, fetchedAt: '2026-09-30T00:00:01.000Z', days: { '2026-09-29': counts({}), '2026-09-30': counts({}) } });
+  await h.instance.checkPending();
+  assert.equal((await h.memberStore.getMember(2, next.occurredAt)).sourceLookup.reason, 'day_closed');
+  assert.equal((await h.memberStore.getPendingSourceLookups()).length, 0);
+  h.setSnapshot({ channelId, fetchedAt: '2026-09-30T00:01:00.000Z', days: { '2026-09-29': counts({ ads: 1 }), '2026-09-30': counts({}) } });
+  await h.instance.checkPending();
+  assert.equal((await h.memberStore.getMember(2, next.occurredAt)).source.type, 'unknown');
+});
+
+test('failed final source request closes yesterday without replacing the known source', async t => {
+  const h = await harness(t);
+  const event = join(1, '01:00:00', day, { type: 'invite_link', name: 'Direct' });
+  await h.memberStore.recordMemberEvent(event);
+  h.setNow('2026-09-29T00:00:01.000Z');
+  h.setSnapshot(new Error('SOURCE_STATISTICS_TIMEOUT'));
+  await h.instance.checkPending();
+  const member = await h.memberStore.getMember(1, event.occurredAt);
+  assert.equal(member.source.type, 'invite_link');
+  assert.equal(member.sourceLookup.reason, 'day_closed');
+  assert.equal((await h.memberStore.getPendingSourceLookups()).length, 0);
+  assert.equal(Object.keys((await h.state()).pending).length, 0);
 });
